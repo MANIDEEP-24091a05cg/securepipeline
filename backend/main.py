@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import spacy
@@ -22,8 +24,10 @@ from backend.detector import DomainMode, SensitiveDataDetector, parse_mode
 from backend.file_parser import FileValidationError, detect_extension, parse_document_bytes
 from backend.image_masker import (
     SUPPORTED_IMAGE_EXTENSIONS,
+    ManualRegionBox,
     OcrFn,
     VisionRedactors,
+    apply_manual_regions,
     configure_tesseract,
     is_tesseract_configured,
     load_vision_redactors,
@@ -34,7 +38,7 @@ from backend.image_masker import (
 )
 from backend.llm_client import LLMClient, LLMUnavailableError
 from backend.math_engine import evaluate_response
-from backend.pseudonymizer import Pseudonymizer
+from backend.pseudonymizer import CandidateDiagnostic, Pseudonymizer, SanitizeResult
 from backend.vault import Vault
 
 logger = logging.getLogger(__name__)
@@ -54,6 +58,93 @@ def resolve_sensitivity_threshold(sensitivity: str) -> float:
             f"Unsupported sensitivity {sensitivity!r}. Must be one of: low, medium, high."
         )
     return SENSITIVITY_THRESHOLDS[key]
+
+
+def _write_detection_debug_log(
+    data_dir: Path,
+    session_id: str,
+    source: str,
+    diagnostics: Sequence[CandidateDiagnostic],
+) -> None:
+    """Append raw-value detection diagnostics strictly to gitignored data/detection_debug.log."""
+    if not diagnostics:
+        return
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_path = data_dir / "detection_debug.log"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    with log_path.open("a", encoding="utf-8") as fh:
+        for diag in diagnostics:
+            entry = {
+                "timestamp": timestamp,
+                "session_id": session_id,
+                "source": source,
+                **diag.to_public_dict(),
+                "raw_value": diag.raw_value,
+            }
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _run_sanitize_with_debug(
+    state: GatewayState,
+    session_id: str,
+    text: str,
+    domain_mode: DomainMode,
+    use_gliner: bool,
+    threshold: float,
+    deny_terms: Sequence[str],
+    debug: bool,
+    source: str,
+) -> tuple[SanitizeResult, list[DetectionDetailItem]]:
+    """Run sanitization and optionally collect Presidio decision-process diagnostics."""
+    if not debug:
+        sanitized = state.pseudonymizer.sanitize(
+            session_id,
+            text,
+            lambda sample: state.detector.detect(
+                sample,
+                mode=domain_mode,
+                use_gliner=use_gliner,
+                score_threshold=threshold,
+            ),
+            leak_threshold=threshold,
+            deny_terms=deny_terms,
+        )
+        return sanitized, []
+
+    pre_dropped: list[CandidateDiagnostic] = []
+    diagnostics_out: list[CandidateDiagnostic] = []
+    first_call = {"done": False}
+
+    def _detect_with_diag(sample: str):
+        if not first_call["done"]:
+            first_call["done"] = True
+            spans, dropped = state.detector.detect_with_diagnostics(
+                sample,
+                mode=domain_mode,
+                use_gliner=use_gliner,
+                score_threshold=threshold,
+            )
+            pre_dropped.extend(dropped)
+            return spans
+        return state.detector.detect(
+            sample,
+            mode=domain_mode,
+            use_gliner=use_gliner,
+            score_threshold=threshold,
+        )
+
+    sanitized = state.pseudonymizer.sanitize(
+        session_id,
+        text,
+        _detect_with_diag,
+        leak_threshold=threshold,
+        deny_terms=deny_terms,
+        pre_dropped_diagnostics=pre_dropped,
+        diagnostics_out=diagnostics_out,
+    )
+    _write_detection_debug_log(state.settings.data_dir, session_id, source, diagnostics_out)
+    details = [DetectionDetailItem(**d.to_public_dict()) for d in diagnostics_out]
+    return sanitized, details
 
 
 def _parse_upload_deny_terms(raw_terms: list[str]) -> list[str]:
@@ -100,6 +191,18 @@ class ChatRequest(BaseModel):
     use_gliner: bool = False
     sensitivity: str = "medium"
     deny_terms: list[str] = Field(default_factory=list)
+    debug: bool = False
+
+
+class DetectionDetailItem(BaseModel):
+    """Diagnostic candidate entry exposed to UI when debug=True (never contains raw values)."""
+
+    entity_type: str
+    recognizer_name: str
+    score: float
+    kept: bool
+    drop_reason: str | None = None
+    token: str | None = None
 
 
 class EntityItem(BaseModel):
@@ -127,6 +230,7 @@ class ChatResponse(BaseModel):
     latency_ms: int
     calculations: list[CalculationItem] = Field(default_factory=list)
     notice: str | None = None
+    detection_details: list[DetectionDetailItem] = Field(default_factory=list)
 
 
 class AuditResponse(BaseModel):
@@ -143,6 +247,18 @@ class DeleteSessionResponse(BaseModel):
     session_id: str
 
 
+class ImageDebugItem(BaseModel):
+    """Metadata-only image detection stats shown under debug mode (never raw values)."""
+
+    sanitized_ocr_text: str = ""
+    cascade_plate_count: int = 0
+    color_shape_plate_count: int = 0
+    total_plate_count: int = 0
+    face_count: int = 0
+    qr_count: int = 0
+    barcode_count: int = 0
+
+
 class UploadResponse(BaseModel):
     """Response payload for POST /upload."""
 
@@ -155,6 +271,72 @@ class UploadResponse(BaseModel):
     page_count: int = 1
     extracted_chars: int = 0
     masked_image_base64: str | None = None
+    requires_approval: bool = False
+    detection_details: list[DetectionDetailItem] = Field(default_factory=list)
+    image_debug: ImageDebugItem | None = None
+
+
+class ManualRegionItem(BaseModel):
+    """User-drawn rectangular region in image pixel coordinates."""
+
+    x: float
+    y: float
+    width: float = Field(..., gt=0)
+    height: float = Field(..., gt=0)
+
+
+class ManualRegionsRequest(BaseModel):
+    """Request payload for POST /upload/{upload_id}/regions."""
+
+    session_id: str
+    regions: list[ManualRegionItem] = Field(..., min_length=1)
+
+
+class ManualRegionsResponse(BaseModel):
+    """Response payload for POST /upload/{upload_id}/regions."""
+
+    upload_id: str
+    masked_image_base64: str
+    entities: list[EntityItem]
+    added_entities: list[EntityItem]
+    manual_region_count: int
+
+
+class UploadReviewRequest(BaseModel):
+    """Request payload for approving or rejecting a staged image upload."""
+
+    session_id: str
+
+
+class UploadApproveResponse(BaseModel):
+    """Response payload for POST /upload/{upload_id}/approve."""
+
+    approved: bool
+    upload_id: str
+    filename: str
+
+
+class UploadRejectResponse(BaseModel):
+    """Response payload for POST /upload/{upload_id}/reject."""
+
+    rejected: bool
+    upload_id: str
+    filename: str
+
+
+@dataclass
+class StagedImageUpload:
+    """In-memory staged masked image held until explicit human approval or rejection."""
+
+    upload_id: str
+    session_id: str
+    filename: str
+    file_type: str
+    sanitized_ocr_text: str
+    entities: list[dict[str, str]]
+    masked_png_bytes: bytes
+    mode: str
+    manual_region_count: int = 0
 
 
 @dataclass
@@ -172,6 +354,7 @@ class GatewayState:
     histories: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     pending_documents: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     pending_images: dict[str, bytes] = field(default_factory=dict)
+    staged_uploads: dict[str, StagedImageUpload] = field(default_factory=dict)
 
 
 def _resolve_vault_key(settings: Settings) -> str:
@@ -273,17 +456,16 @@ def create_app(
 
         # 1 & 2. Manual overrides, deny_terms, vault recall, detection, and leak check.
         logger.info("Processing /chat request (deny_terms_count=%d)", len(payload.deny_terms))
-        sanitized = state.pseudonymizer.sanitize(
-            payload.session_id,
-            payload.message,
-            lambda text: state.detector.detect(
-                text,
-                mode=domain_mode,
-                use_gliner=payload.use_gliner,
-                score_threshold=threshold,
-            ),
-            leak_threshold=threshold,
+        sanitized, detection_details = _run_sanitize_with_debug(
+            state=state,
+            session_id=payload.session_id,
+            text=payload.message,
+            domain_mode=domain_mode,
+            use_gliner=payload.use_gliner,
+            threshold=threshold,
             deny_terms=payload.deny_terms,
+            debug=payload.debug,
+            source="chat",
         )
 
         # Enable formula mode in all modes except code whenever AMOUNT tokens exist in session.
@@ -352,6 +534,7 @@ def create_app(
             latency_ms=llm_resp.latency_ms,
             calculations=calculations,
             notice=llm_resp.notice,
+            detection_details=detection_details,
         )
 
     @application.post("/upload", response_model=UploadResponse)
@@ -362,6 +545,7 @@ def create_app(
         sensitivity: str = Form("medium"),
         use_gliner: bool = Form(False),
         deny_terms: list[str] = Form(default=[]),
+        debug: bool = Form(False),
         file: UploadFile = File(...),
     ) -> UploadResponse:
         state: GatewayState = request.app.state.gateway
@@ -383,37 +567,67 @@ def create_app(
         ext = detect_extension(filename)
 
         if ext in SUPPORTED_IMAGE_EXTENSIONS:
+            img_pre_dropped: list[CandidateDiagnostic] = []
+            img_first_call = {"done": False}
+
+            def _img_detect(sample: str):
+                if debug and not img_first_call["done"]:
+                    img_first_call["done"] = True
+                    spans, dropped = state.detector.detect_with_diagnostics(
+                        sample,
+                        mode=domain_mode,
+                        use_gliner=use_gliner,
+                        score_threshold=threshold,
+                    )
+                    img_pre_dropped.extend(dropped)
+                    return spans
+                return state.detector.detect(
+                    sample,
+                    mode=domain_mode,
+                    use_gliner=use_gliner,
+                    score_threshold=threshold,
+                )
+
             try:
                 img_result = mask_image_bytes(
                     filename=filename,
                     raw_bytes=raw_bytes,
                     session_id=session_id,
                     pseudonymizer=state.pseudonymizer,
-                    detect_fn=lambda text: state.detector.detect(
-                        text,
-                        mode=domain_mode,
-                        use_gliner=use_gliner,
-                        score_threshold=threshold,
-                    ),
+                    detect_fn=_img_detect,
                     leak_threshold=threshold,
                     ocr_fn=state.ocr_fn,
                     vision_redactors=state.vision_redactors,
                     deny_terms=parsed_deny_terms,
+                    pre_dropped_diagnostics=img_pre_dropped,
+                    collect_diagnostics=debug,
                 )
             except FileValidationError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-            state.pending_images[session_id] = img_result.masked_png_bytes
-            if img_result.sanitized_ocr_text:
-                state.pending_documents.setdefault(session_id, []).append(
-                    {
-                        "filename": f"{img_result.filename} (OCR)",
-                        "file_type": img_result.file_type,
-                        "sanitized_text": img_result.sanitized_ocr_text,
-                    }
+            if debug:
+                _write_detection_debug_log(
+                    state.settings.data_dir,
+                    session_id,
+                    f"upload:{img_result.filename}",
+                    img_result.diagnostics,
                 )
 
+            upload_id = str(uuid.uuid4())
             entity_dicts = [e.to_dict() for e in img_result.entities]
+
+            # Hold masked image in staging until the user explicitly approves it.
+            state.staged_uploads[upload_id] = StagedImageUpload(
+                upload_id=upload_id,
+                session_id=session_id,
+                filename=img_result.filename,
+                file_type=img_result.file_type,
+                sanitized_ocr_text=img_result.sanitized_ocr_text,
+                entities=list(entity_dicts),
+                masked_png_bytes=img_result.masked_png_bytes,
+                mode=domain_mode.value,
+            )
+
             state.audit.log_event(
                 session_id=session_id,
                 event_type="upload",
@@ -422,8 +636,20 @@ def create_app(
                 mode=domain_mode.value,
             )
 
+            image_debug_payload: ImageDebugItem | None = None
+            if debug and img_result.image_debug is not None:
+                image_debug_payload = ImageDebugItem(
+                    sanitized_ocr_text=img_result.image_debug.sanitized_ocr_text,
+                    cascade_plate_count=img_result.image_debug.cascade_plate_count,
+                    color_shape_plate_count=img_result.image_debug.color_shape_plate_count,
+                    total_plate_count=img_result.image_debug.total_plate_count,
+                    face_count=img_result.image_debug.face_count,
+                    qr_count=img_result.image_debug.qr_count,
+                    barcode_count=img_result.image_debug.barcode_count,
+                )
+
             return UploadResponse(
-                upload_id=str(uuid.uuid4()),
+                upload_id=upload_id,
                 filename=img_result.filename,
                 file_type=img_result.file_type,
                 entities=[EntityItem(**item) for item in entity_dicts],
@@ -432,6 +658,12 @@ def create_app(
                 page_count=1,
                 extracted_chars=len(img_result.sanitized_ocr_text),
                 masked_image_base64=img_result.masked_image_base64,
+                requires_approval=True,
+                detection_details=[
+                    DetectionDetailItem(**d.to_public_dict())
+                    for d in img_result.diagnostics
+                ],
+                image_debug=image_debug_payload,
             )
 
         page_ocr_fn = None
@@ -449,17 +681,16 @@ def create_app(
         except FileValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-        sanitized = state.pseudonymizer.sanitize(
-            session_id,
-            parsed.text,
-            lambda text: state.detector.detect(
-                text,
-                mode=domain_mode,
-                use_gliner=use_gliner,
-                score_threshold=threshold,
-            ),
-            leak_threshold=threshold,
+        sanitized, doc_details = _run_sanitize_with_debug(
+            state=state,
+            session_id=session_id,
+            text=parsed.text,
+            domain_mode=domain_mode,
+            use_gliner=use_gliner,
+            threshold=threshold,
             deny_terms=parsed_deny_terms,
+            debug=debug,
+            source=f"upload:{parsed.filename}",
         )
 
         state.pending_documents.setdefault(session_id, []).append(
@@ -489,6 +720,118 @@ def create_app(
             page_count=parsed.page_count,
             extracted_chars=len(parsed.text),
             masked_image_base64=None,
+            detection_details=doc_details,
+        )
+
+    @application.post("/upload/{upload_id}/regions", response_model=ManualRegionsResponse)
+    def add_manual_regions(
+        upload_id: str,
+        payload: ManualRegionsRequest,
+        request: Request,
+    ) -> ManualRegionsResponse:
+        state: GatewayState = request.app.state.gateway
+        staged = state.staged_uploads.get(upload_id)
+        if staged is None or staged.session_id != payload.session_id:
+            raise HTTPException(status_code=404, detail="Staged image upload not found.")
+
+        boxes = [
+            ManualRegionBox(
+                x=int(round(item.x)),
+                y=int(round(item.y)),
+                width=int(round(item.width)),
+                height=int(round(item.height)),
+            )
+            for item in payload.regions
+        ]
+        try:
+            updated_png, updated_b64, added_entities = apply_manual_regions(
+                staged.masked_png_bytes,
+                boxes,
+                start_index=staged.manual_region_count + 1,
+            )
+        except FileValidationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        staged.masked_png_bytes = updated_png
+        staged.entities.extend(added_entities)
+        staged.manual_region_count += len(added_entities)
+
+        state.audit.log_event(
+            session_id=staged.session_id,
+            event_type="upload_regions",
+            entities=added_entities,
+            provider=None,
+            mode=staged.mode,
+        )
+
+        return ManualRegionsResponse(
+            upload_id=upload_id,
+            masked_image_base64=updated_b64,
+            entities=[EntityItem(**item) for item in staged.entities],
+            added_entities=[EntityItem(**item) for item in added_entities],
+            manual_region_count=staged.manual_region_count,
+        )
+
+    @application.post("/upload/{upload_id}/approve", response_model=UploadApproveResponse)
+    def approve_staged_upload(
+        upload_id: str,
+        payload: UploadReviewRequest,
+        request: Request,
+    ) -> UploadApproveResponse:
+        state: GatewayState = request.app.state.gateway
+        staged = state.staged_uploads.get(upload_id)
+        if staged is None or staged.session_id != payload.session_id:
+            raise HTTPException(status_code=404, detail="Staged image upload not found.")
+
+        state.staged_uploads.pop(upload_id, None)
+        state.pending_images[staged.session_id] = staged.masked_png_bytes
+        if staged.sanitized_ocr_text:
+            state.pending_documents.setdefault(staged.session_id, []).append(
+                {
+                    "filename": f"{staged.filename} (OCR)",
+                    "file_type": staged.file_type,
+                    "sanitized_text": staged.sanitized_ocr_text,
+                }
+            )
+
+        state.audit.log_event(
+            session_id=staged.session_id,
+            event_type="upload_approve",
+            entities=[],
+            provider=None,
+            mode=staged.mode,
+        )
+
+        return UploadApproveResponse(
+            approved=True,
+            upload_id=upload_id,
+            filename=staged.filename,
+        )
+
+    @application.post("/upload/{upload_id}/reject", response_model=UploadRejectResponse)
+    def reject_staged_upload(
+        upload_id: str,
+        payload: UploadReviewRequest,
+        request: Request,
+    ) -> UploadRejectResponse:
+        state: GatewayState = request.app.state.gateway
+        staged = state.staged_uploads.get(upload_id)
+        if staged is None or staged.session_id != payload.session_id:
+            raise HTTPException(status_code=404, detail="Staged image upload not found.")
+
+        state.staged_uploads.pop(upload_id, None)
+        state.audit.log_event(
+            session_id=staged.session_id,
+            event_type="upload_reject",
+            entities=[],
+            provider=None,
+            mode=staged.mode,
+        )
+
+        return UploadRejectResponse(
+            rejected=True,
+            upload_id=upload_id,
+            filename=staged.filename,
         )
 
     @application.get("/session/{session_id}/audit", response_model=AuditResponse)
@@ -503,12 +846,18 @@ def create_app(
         had_history = session_id in state.histories
         had_docs = session_id in state.pending_documents
         had_image = session_id in state.pending_images
+        staged_ids = [
+            uid for uid, item in state.staged_uploads.items() if item.session_id == session_id
+        ]
+        had_staged = bool(staged_ids)
+        for uid in staged_ids:
+            state.staged_uploads.pop(uid, None)
         state.histories.pop(session_id, None)
         state.pending_documents.pop(session_id, None)
         state.pending_images.pop(session_id, None)
         deleted_db = state.vault.delete_session(session_id)
 
-        if not (deleted_db or had_history or had_docs or had_image):
+        if not (deleted_db or had_history or had_docs or had_image or had_staged):
             raise HTTPException(status_code=404, detail="Session not found.")
 
         return DeleteSessionResponse(deleted=True, session_id=session_id)

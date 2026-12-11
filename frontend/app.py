@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from typing import Any
 
 import httpx
 import streamlit as st
+from PIL import Image, ImageDraw
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -154,6 +156,7 @@ def _send_chat(
     sensitivity: str,
     use_gliner: bool,
     deny_terms: list[str],
+    debug: bool = False,
 ) -> dict[str, Any] | None:
     payload = {
         "session_id": session_id,
@@ -162,6 +165,7 @@ def _send_chat(
         "sensitivity": sensitivity,
         "use_gliner": use_gliner,
         "deny_terms": deny_terms,
+        "debug": debug,
     }
     try:
         resp = httpx.post(f"{BACKEND_URL}/chat", json=payload, timeout=60.0)
@@ -185,6 +189,7 @@ def _handle_upload(
     sensitivity: str,
     use_gliner: bool = False,
     deny_terms: list[str] | None = None,
+    debug: bool = False,
 ) -> None:
     files = {
         "file": (
@@ -199,6 +204,7 @@ def _handle_upload(
         "sensitivity": sensitivity,
         "use_gliner": str(use_gliner).lower(),
         "deny_terms": json.dumps(deny_terms or []),
+        "debug": str(debug).lower(),
     }
     try:
         resp = httpx.post(f"{BACKEND_URL}/upload", data=data, files=files, timeout=60.0)
@@ -216,6 +222,8 @@ def _handle_upload(
                 "sanitized_text": result.get("sanitized_text")
                 or result.get("sanitized_preview", ""),
                 "masked_image_base64": result.get("masked_image_base64"),
+                "detection_details": result.get("detection_details", []),
+                "image_debug": result.get("image_debug"),
             }
         )
         masked_b64 = result.get("masked_image_base64")
@@ -223,9 +231,15 @@ def _handle_upload(
             uploaded_images = st.session_state.setdefault("uploaded_images", [])
             uploaded_images.append(
                 {
+                    "upload_id": result.get("upload_id", ""),
                     "filename": result.get("filename", uploaded_file.name),
                     "original_bytes": uploaded_file.getvalue(),
                     "masked_bytes": base64.b64decode(masked_b64),
+                    "status": "pending",
+                    "manual_region_count": 0,
+                    "clear_nonce": 0,
+                    "clear_version": "",
+                    "entities": result.get("entities", []),
                 }
             )
     except httpx.TimeoutException:
@@ -234,6 +248,196 @@ def _handle_upload(
         st.sidebar.error(_backend_unreachable_message())
     except httpx.HTTPStatusError as exc:
         st.sidebar.error(f"Upload failed: {_extract_error_detail(exc.response)}")
+
+
+_CANVAS_ORIGIN_OFFSET = {"left": 0.0, "top": 0.0, "center": 0.5, "right": 1.0, "bottom": 1.0}
+
+
+def extract_canvas_regions(
+    json_data: dict[str, Any] | None,
+    scale_x: float,
+    scale_y: float,
+    background_fit: dict[str, float] | None = None,
+) -> list[dict[str, int]]:
+    """Convert Fabric.js rect objects from streamlit-drawable-canvas into image pixel boxes."""
+    if not json_data:
+        return []
+    objects = json_data.get("objects")
+    if not isinstance(objects, list):
+        return []
+
+    eff_sx = scale_x
+    eff_sy = scale_y
+    offset_x = 0.0
+    offset_y = 0.0
+    if background_fit:
+        fit_sx = float(background_fit.get("scale_x", 0.0) or 0.0)
+        fit_sy = float(background_fit.get("scale_y", 0.0) or 0.0)
+        if fit_sx > 0 and fit_sy > 0:
+            eff_sx = fit_sx
+            eff_sy = fit_sy
+            offset_x = float(background_fit.get("offset_x", 0.0) or 0.0)
+            offset_y = float(background_fit.get("offset_y", 0.0) or 0.0)
+
+    if eff_sx <= 0 or eff_sy <= 0:
+        return []
+
+    regions: list[dict[str, int]] = []
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        obj_type = str(obj.get("type", "")).strip().lower()
+        if obj_type not in {"rect", "labeledrect"}:
+            continue
+        sx = float(obj.get("scaleX", 1.0) or 1.0)
+        sy = float(obj.get("scaleY", 1.0) or 1.0)
+        raw_w = abs(float(obj.get("width", 0.0) or 0.0) * sx)
+        raw_h = abs(float(obj.get("height", 0.0) or 0.0) * sy)
+        if raw_w <= 1.0 or raw_h <= 1.0:
+            continue
+        origin_x = _CANVAS_ORIGIN_OFFSET.get(str(obj.get("originX", "left")), 0.0)
+        origin_y = _CANVAS_ORIGIN_OFFSET.get(str(obj.get("originY", "top")), 0.0)
+        left = float(obj.get("left", 0.0) or 0.0) - origin_x * raw_w - offset_x
+        top = float(obj.get("top", 0.0) or 0.0) - origin_y * raw_h - offset_y
+        regions.append(
+            {
+                "x": max(0, int(round(left / eff_sx))),
+                "y": max(0, int(round(top / eff_sy))),
+                "width": max(1, int(round(raw_w / eff_sx))),
+                "height": max(1, int(round(raw_h / eff_sy))),
+            }
+        )
+    return regions
+
+
+def draw_preview_rectangle(
+    image_bytes: bytes,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+) -> bytes:
+    """Overlay a temporary highlight rectangle on masked image bytes for pixel-input preview."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        preview = img.convert("RGB")
+    img_w, img_h = preview.size
+    x1 = max(0, min(img_w - 1, int(x)))
+    y1 = max(0, min(img_h - 1, int(y)))
+    x2 = max(0, min(img_w - 1, int(x + max(1, width))))
+    y2 = max(0, min(img_h - 1, int(y + max(1, height))))
+    if x2 > x1 and y2 > y1:
+        draw = ImageDraw.Draw(preview)
+        draw.rectangle((x1, y1, x2, y2), outline=(6, 182, 212), width=3)
+    buf = io.BytesIO()
+    preview.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _apply_image_regions(
+    session_id: str,
+    upload_id: str,
+    regions: list[dict[str, int]],
+) -> dict[str, Any] | None:
+    try:
+        resp = httpx.post(
+            f"{BACKEND_URL}/upload/{upload_id}/regions",
+            json={"session_id": session_id, "regions": regions},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.TimeoutException:
+        st.error("The cloud model took too long")
+        return None
+    except httpx.RequestError:
+        st.error(_backend_unreachable_message())
+        return None
+    except httpx.HTTPStatusError as exc:
+        st.error(f"Could not apply manual regions: {_extract_error_detail(exc.response)}")
+        return None
+
+
+def _approve_image_upload(session_id: str, upload_id: str) -> dict[str, Any] | None:
+    try:
+        resp = httpx.post(
+            f"{BACKEND_URL}/upload/{upload_id}/approve",
+            json={"session_id": session_id},
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.TimeoutException:
+        st.error("The cloud model took too long")
+        return None
+    except httpx.RequestError:
+        st.error(_backend_unreachable_message())
+        return None
+    except httpx.HTTPStatusError as exc:
+        st.error(f"Could not approve image: {_extract_error_detail(exc.response)}")
+        return None
+
+
+def _reject_image_upload(session_id: str, upload_id: str) -> dict[str, Any] | None:
+    try:
+        resp = httpx.post(
+            f"{BACKEND_URL}/upload/{upload_id}/reject",
+            json={"session_id": session_id},
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.TimeoutException:
+        st.error("The cloud model took too long")
+        return None
+    except httpx.RequestError:
+        st.error(_backend_unreachable_message())
+        return None
+    except httpx.HTTPStatusError as exc:
+        st.error(f"Could not reject image: {_extract_error_detail(exc.response)}")
+        return None
+
+
+def _render_rect_canvas(
+    image_bytes: bytes,
+    upload_id: str,
+    clear_version: str = "",
+) -> tuple[list[dict[str, int]], tuple[int, int]]:
+    """Render an interactive rectangle canvas via streamlit-drawable-canvas and return scaled regions."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        rgb_img = img.convert("RGB")
+    img_w, img_h = rgb_img.size
+
+    try:
+        from streamlit_drawable_canvas import st_canvas
+    except Exception as exc:
+        st.warning(f"Interactive canvas unavailable: {exc}")
+        return [], (img_w, img_h)
+
+    canvas_w = min(max(1, img_w), 640)
+    scale = canvas_w / max(1, img_w)
+    canvas_h = max(1, round(img_h * scale))
+    initial_drawing = (
+        {"objects": [], "version": clear_version} if clear_version else None
+    )
+
+    canvas_result = st_canvas(
+        fill_color="rgba(6, 182, 212, 0.22)",
+        stroke_width=2,
+        stroke_color="#06B6D4",
+        background_image=rgb_img,
+        update_streamlit=True,
+        width=canvas_w,
+        height=canvas_h,
+        drawing_mode="rect",
+        initial_drawing=initial_drawing,
+        background_image_fit="stretch",
+        key=f"canvas_{upload_id}",
+    )
+    json_data = canvas_result.json_data if canvas_result is not None else None
+    bg_fit = getattr(canvas_result, "background_fit", None) if canvas_result is not None else None
+    regions = extract_canvas_regions(json_data, scale, scale, background_fit=bg_fit)
+    st.caption(f"Regions drawn: {len(regions)}")
+    return regions, (img_w, img_h)
 
 
 def _render_calculations(calculations: list[dict[str, str]]) -> None:
@@ -245,6 +449,111 @@ def _render_calculations(calculations: list[dict[str, str]]) -> None:
             expr = calc.get("expression_with_tokens", "")
             res = calc.get("result", "")
             st.markdown(f"- `{expr}` → **{res}**")
+
+
+def _render_detection_details(details: list[dict[str, Any]], label: str = "Detection details") -> None:
+    """Render candidate span diagnostics (token and type only, never raw values)."""
+    if not details:
+        return
+    rows = [
+        {
+            "entity_type": d.get("entity_type", ""),
+            "recognizer": d.get("recognizer_name", ""),
+            "score": d.get("score", 0.0),
+            "status": "kept" if d.get("kept") else "dropped",
+            "drop_reason": d.get("drop_reason") or "",
+            "token": d.get("token") or "",
+        }
+        for d in details
+    ]
+    with st.expander(label):
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+
+
+def send_message(
+    prompt_text: str,
+    mode: str,
+    sensitivity: str,
+    use_gliner: bool,
+    deny_terms: list[str],
+    debug: bool = False,
+) -> bool:
+    """Single entry point to send any user/example prompt to /chat and record the exchange."""
+    if not prompt_text or not prompt_text.strip():
+        return False
+
+    if not st.session_state.get("session_id"):
+        st.session_state["session_id"] = _create_session()
+    sid = st.session_state.get("session_id")
+    if not sid:
+        return False
+
+    with st.spinner("Sanitizing and asking the cloud model..."):
+        result = _send_chat(
+            session_id=sid,
+            prompt=prompt_text,
+            mode=mode,
+            sensitivity=sensitivity,
+            use_gliner=use_gliner,
+            deny_terms=deny_terms,
+            debug=debug,
+        )
+    if result is None:
+        return False
+
+    st.session_state["messages"].append(
+        {
+            "user_text": prompt_text,
+            "sanitized_prompt": result["sanitized_prompt"],
+            "answer": result["answer"],
+            "raw_llm_response": result["raw_llm_response"],
+            "entities": result.get("entities", []),
+            "calculations": result.get("calculations", []),
+            "notice": result.get("notice"),
+            "detection_details": result.get("detection_details", []),
+            "provider": result.get("provider", "unknown"),
+            "latency_ms": result.get("latency_ms", 0),
+        }
+    )
+    return True
+
+
+def _render_user_column(item: dict[str, Any], show_meta: bool = False) -> None:
+    """Render the user's real prompt and restored answer."""
+    with st.chat_message("user"):
+        st.write(item["user_text"])
+    with st.chat_message("assistant"):
+        st.write(item["answer"])
+        _render_calculations(item.get("calculations", []))
+        if item.get("notice"):
+            st.info(item["notice"])
+        if show_meta:
+            st.caption(f"Provider: {item['provider']} · Latency: {item['latency_ms']} ms")
+        _render_detection_details(item.get("detection_details", []))
+
+
+def _render_cloud_column(item: dict[str, Any]) -> None:
+    """Render the sanitized prompt and raw tokenized LLM reply seen by the cloud."""
+    with st.chat_message("user"):
+        st.markdown(render_cloud_html(item["sanitized_prompt"]), unsafe_allow_html=True)
+    with st.chat_message("assistant"):
+        st.markdown(render_cloud_html(item["raw_llm_response"]), unsafe_allow_html=True)
+        st.caption(f"Provider: {item['provider']} · Latency: {item['latency_ms']} ms")
+
+
+def render_exchange(item: dict[str, Any], wiretap_view: bool) -> None:
+    """Render a single conversation exchange in normal or side-by-side Wiretap mode."""
+    if wiretap_view:
+        col_user, col_cloud = st.columns(2)
+        with col_user:
+            st.markdown("#### 👤 Your view")
+            _render_user_column(item, show_meta=False)
+        with col_cloud:
+            st.markdown("#### ☁️ What the cloud saw")
+            _render_cloud_column(item)
+        st.divider()
+    else:
+        _render_user_column(item, show_meta=True)
 
 
 def _select_example(mode_value: str, prompt_text: str) -> None:
@@ -321,6 +630,7 @@ def main() -> None:
         )
         sensitivity = sensitivity_label.lower()
         use_gliner = st.toggle("GLiNER second-pass NER", value=False)
+        show_debug = st.toggle("Show detection details", value=False)
         deny_raw = st.text_area(
             "Always mask these terms",
             placeholder="One term per line (e.g. Project Apollo)",
@@ -348,6 +658,7 @@ def main() -> None:
                     sensitivity,
                     use_gliner=use_gliner,
                     deny_terms=deny_terms,
+                    debug=show_debug,
                 )
 
         if st.session_state["uploads"]:
@@ -363,6 +674,22 @@ def main() -> None:
                     st.code(up["sanitized_preview"] or "(empty)", language=None)
                 with st.expander(f"View full sanitized text ({up['filename']})"):
                     st.code(up.get("sanitized_text") or up["sanitized_preview"] or "(empty)", language=None)
+                _render_detection_details(
+                    up.get("detection_details", []),
+                    label=f"Detection details ({up['filename']})",
+                )
+                img_dbg = up.get("image_debug")
+                if img_dbg:
+                    with st.expander(f"Image debug stats ({up['filename']})"):
+                        st.markdown(
+                            f"- **Plates found (cascade)**: {img_dbg.get('cascade_plate_count', 0)}\n"
+                            f"- **Plates found (colour+shape)**: {img_dbg.get('color_shape_plate_count', 0)}\n"
+                            f"- **Total plates masked**: {img_dbg.get('total_plate_count', 0)}\n"
+                            f"- **Faces / QR / Barcodes**: "
+                            f"{img_dbg.get('face_count', 0)} / {img_dbg.get('qr_count', 0)} / {img_dbg.get('barcode_count', 0)}"
+                        )
+                        st.caption("OCR text read (sanitized):")
+                        st.code(img_dbg.get("sanitized_ocr_text") or "(none)", language=None)
 
         st.divider()
         st.subheader("Protected Entities (Session)")
@@ -396,7 +723,12 @@ def main() -> None:
 
     if st.session_state["uploaded_images"]:
         st.markdown("#### Uploaded Image Inspection")
-        for img_item in st.session_state["uploaded_images"]:
+        active_sid = st.session_state.get("session_id")
+        for idx, img_item in enumerate(list(st.session_state["uploaded_images"])):
+            upload_id = img_item.get("upload_id", "")
+            status = img_item.get("status", "pending")
+            filename = img_item.get("filename", "image.png")
+
             col_orig, col_mask = st.columns(2)
             with col_orig:
                 st.image(img_item["original_bytes"], caption="Your image", use_container_width=True)
@@ -406,6 +738,131 @@ def main() -> None:
                     caption="What the cloud sees",
                     use_container_width=True,
                 )
+
+            if status == "pending" and upload_id and active_sid:
+                st.warning(
+                    f"**{filename}** is awaiting your review and will NOT be sent to the cloud model until approved."
+                )
+                with st.expander(f"Draw extra regions to blur ({filename})"):
+                    st.caption("Draw rectangles on the canvas, then click Blur drawn regions.")
+                    drawn_regions, (img_w, img_h) = _render_rect_canvas(
+                        img_item["masked_bytes"],
+                        upload_id=upload_id,
+                        clear_version=str(img_item.get("clear_version", "")),
+                    )
+                    if st.button("Blur drawn regions", key=f"blur_{upload_id}_{idx}"):
+                        if not drawn_regions:
+                            st.warning("Draw at least one rectangle first")
+                        else:
+                            updated = _apply_image_regions(active_sid, upload_id, drawn_regions)
+                            if updated is not None:
+                                img_item["masked_bytes"] = base64.b64decode(updated["masked_image_base64"])
+                                img_item["manual_region_count"] = updated.get(
+                                    "manual_region_count",
+                                    img_item.get("manual_region_count", 0) + len(drawn_regions),
+                                )
+                                img_item["entities"] = updated.get("entities", img_item.get("entities", []))
+                                next_nonce = int(img_item.get("clear_nonce", 0)) + 1
+                                img_item["clear_nonce"] = next_nonce
+                                img_item["clear_version"] = f"clear_{next_nonce}"
+                                st.rerun()
+
+                    st.divider()
+                    st.caption(
+                        f"Coordinate fallback (original image pixels: {img_w} × {img_h}):"
+                    )
+                    c1, c2, c3, c4 = st.columns(4)
+                    with c1:
+                        fb_x = st.number_input(
+                            "X",
+                            min_value=0,
+                            max_value=max(0, img_w - 1),
+                            value=0,
+                            step=10,
+                            key=f"fb_x_{upload_id}",
+                        )
+                    with c2:
+                        fb_y = st.number_input(
+                            "Y",
+                            min_value=0,
+                            max_value=max(0, img_h - 1),
+                            value=0,
+                            step=10,
+                            key=f"fb_y_{upload_id}",
+                        )
+                    with c3:
+                        fb_w = st.number_input(
+                            "Width",
+                            min_value=1,
+                            max_value=max(1, img_w),
+                            value=min(160, max(1, img_w)),
+                            step=10,
+                            key=f"fb_w_{upload_id}",
+                        )
+                    with c4:
+                        fb_h = st.number_input(
+                            "Height",
+                            min_value=1,
+                            max_value=max(1, img_h),
+                            value=min(60, max(1, img_h)),
+                            step=10,
+                            key=f"fb_h_{upload_id}",
+                        )
+                    preview_bytes = draw_preview_rectangle(
+                        img_item["masked_bytes"],
+                        int(fb_x),
+                        int(fb_y),
+                        int(fb_w),
+                        int(fb_h),
+                    )
+                    st.image(
+                        preview_bytes,
+                        caption="Fallback region preview (cyan outline)",
+                        use_container_width=True,
+                    )
+                    if st.button("Add region", key=f"fb_add_{upload_id}_{idx}"):
+                        updated = _apply_image_regions(
+                            active_sid,
+                            upload_id,
+                            [{"x": int(fb_x), "y": int(fb_y), "width": int(fb_w), "height": int(fb_h)}],
+                        )
+                        if updated is not None:
+                            img_item["masked_bytes"] = base64.b64decode(updated["masked_image_base64"])
+                            img_item["manual_region_count"] = updated.get(
+                                "manual_region_count",
+                                img_item.get("manual_region_count", 0) + 1,
+                            )
+                            img_item["entities"] = updated.get("entities", img_item.get("entities", []))
+                            st.rerun()
+
+                act_approve, act_reject = st.columns(2)
+                with act_approve:
+                    if st.button(
+                        "Approve and send",
+                        key=f"approve_{upload_id}_{idx}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        res = _approve_image_upload(active_sid, upload_id)
+                        if res is not None:
+                            img_item["status"] = "approved"
+                            st.rerun()
+                with act_reject:
+                    if st.button(
+                        "Reject",
+                        key=f"reject_{upload_id}_{idx}",
+                        use_container_width=True,
+                    ):
+                        res = _reject_image_upload(active_sid, upload_id)
+                        if res is not None:
+                            st.session_state["uploaded_images"] = [
+                                item
+                                for item in st.session_state["uploaded_images"]
+                                if item.get("upload_id") != upload_id
+                            ]
+                            st.rerun()
+            elif status == "approved":
+                st.success(f"**{filename}** approved for the next chat turn.")
         st.divider()
 
     pending_prompt: str | None = st.session_state.pop("pending_prompt", None)
@@ -423,34 +880,7 @@ def main() -> None:
                 )
 
     for item in st.session_state["messages"]:
-        if wiretap_view:
-            col_user, col_cloud = st.columns(2)
-            with col_user:
-                st.markdown("#### 👤 Your view")
-                with st.chat_message("user"):
-                    st.write(item["user_prompt"])
-                with st.chat_message("assistant"):
-                    st.write(item["answer"])
-                    _render_calculations(item.get("calculations", []))
-                    if item.get("notice"):
-                        st.info(item["notice"])
-            with col_cloud:
-                st.markdown("#### ☁️ What the cloud saw")
-                with st.chat_message("user"):
-                    st.markdown(render_cloud_html(item["sanitized_prompt"]), unsafe_allow_html=True)
-                with st.chat_message("assistant"):
-                    st.markdown(render_cloud_html(item["raw_llm_response"]), unsafe_allow_html=True)
-                    st.caption(f"Provider: {item['provider']} · Latency: {item['latency_ms']} ms")
-            st.divider()
-        else:
-            with st.chat_message("user"):
-                st.write(item["user_prompt"])
-            with st.chat_message("assistant"):
-                st.write(item["answer"])
-                _render_calculations(item.get("calculations", []))
-                if item.get("notice"):
-                    st.info(item["notice"])
-                st.caption(f"Provider: {item['provider']} · Latency: {item['latency_ms']} ms")
+        render_exchange(item, wiretap_view=wiretap_view)
 
     user_input = st.chat_input("Ask anything about sensitive documents, invoices, notices, or code...")
     st.markdown(
@@ -460,34 +890,15 @@ def main() -> None:
 
     prompt_to_send = pending_prompt or user_input
     if prompt_to_send:
-        if not st.session_state["session_id"]:
-            st.session_state["session_id"] = _create_session()
-        sid = st.session_state["session_id"]
-        if sid:
-            with st.spinner("Sanitizing and asking the cloud model..."):
-                result = _send_chat(
-                    session_id=sid,
-                    prompt=prompt_to_send,
-                    mode=mode,
-                    sensitivity=sensitivity,
-                    use_gliner=use_gliner,
-                    deny_terms=deny_terms,
-                )
-            if result is not None:
-                st.session_state["messages"].append(
-                    {
-                        "user_prompt": prompt_to_send,
-                        "answer": result["answer"],
-                        "sanitized_prompt": result["sanitized_prompt"],
-                        "raw_llm_response": result["raw_llm_response"],
-                        "entities": result.get("entities", []),
-                        "provider": result.get("provider", "unknown"),
-                        "latency_ms": result.get("latency_ms", 0),
-                        "calculations": result.get("calculations", []),
-                        "notice": result.get("notice"),
-                    }
-                )
-                st.rerun()
+        if send_message(
+            prompt_text=prompt_to_send,
+            mode=mode,
+            sensitivity=sensitivity,
+            use_gliner=use_gliner,
+            deny_terms=deny_terms,
+            debug=show_debug,
+        ):
+            st.rerun()
 
 
 if __name__ == "__main__":

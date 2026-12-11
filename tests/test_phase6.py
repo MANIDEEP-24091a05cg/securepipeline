@@ -210,8 +210,17 @@ def test_upload_image_attaches_masked_png_once_and_groq_fallback_sets_notice(
         assert up_res.status_code == 200
         up_body = up_res.json()
         assert up_body["masked_image_base64"] is not None
+        assert up_body["requires_approval"] is True
         assert base64.b64decode(up_body["masked_image_base64"]).startswith(b"\x89PNG")
         assert "Vikram Rao" not in up_body["sanitized_preview"]
+
+        # Approve the staged image before sending to the cloud model.
+        app_res = client.post(
+            f"/upload/{up_body['upload_id']}/approve",
+            json={"session_id": sid},
+        )
+        assert app_res.status_code == 200
+        assert app_res.json()["approved"] is True
 
         # Turn 1: image + OCR text sent together.
         c1 = client.post(
@@ -269,11 +278,16 @@ def test_upload_image_attaches_masked_png_once_and_groq_fallback_sets_notice(
     )
     with TestClient(app_fb) as client:
         sid_fb = client.post("/session").json()["session_id"]
-        client.post(
+        up_fb = client.post(
             "/upload",
             data={"session_id": sid_fb, "mode": "finance", "sensitivity": "medium"},
             files={"file": ("invoice_image.png", invoice_bytes, "image/png")},
         )
+        assert up_fb.status_code == 200
+        assert client.post(
+            f"/upload/{up_fb.json()['upload_id']}/approve",
+            json={"session_id": sid_fb},
+        ).status_code == 200
         fb_res = client.post(
             "/chat",
             json={"session_id": sid_fb, "message": "Read the invoice.", "mode": "finance"},

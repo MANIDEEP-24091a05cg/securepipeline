@@ -354,6 +354,7 @@ def _build_internal_hostname_recognizer(internal_domains: Sequence[str]) -> Patt
         patterns=patterns,
         context=["host", "hostname", "endpoint", "server", "db", "url", "http", "https"],
         supported_language="en",
+        name="InternalHostnameRecognizer",
     )
 
 
@@ -364,6 +365,7 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         patterns=[Pattern(name="indian_pan", regex=r"\b[A-Z]{5}[0-9]{4}[A-Z]\b", score=0.75)],
         context=["pan", "permanent account", "income tax", "tax", "kyc"],
         supported_language="en",
+        name="PanRecognizer",
     )
 
     gstin_recognizer = PatternRecognizer(
@@ -377,6 +379,7 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         ],
         context=["gstin", "gst", "tax invoice", "invoice"],
         supported_language="en",
+        name="GstinRecognizer",
     )
 
     ifsc_recognizer = PatternRecognizer(
@@ -384,6 +387,7 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         patterns=[Pattern(name="indian_ifsc", regex=r"\b[A-Z]{4}0[A-Z0-9]{6}\b", score=0.85)],
         context=["ifsc", "neft", "rtgs", "imps", "bank", "branch"],
         supported_language="en",
+        name="IfscRecognizer",
     )
 
     in_phone_recognizer = PatternRecognizer(
@@ -402,6 +406,7 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         ],
         context=["phone", "mobile", "mob", "cell", "contact", "call", "whatsapp", "tel"],
         supported_language="en",
+        name="InPhoneRecognizer",
     )
 
     amount_recognizer = PatternRecognizer(
@@ -410,19 +415,23 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
             Pattern(
                 name="currency_prefix_amount",
                 regex=(
-                    r"(?:₹|\$|€|\b(?:Rs\.?|INR|USD|EUR))"
-                    r"\s*(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+                    r"(?:₹|\$|€|(?i:\b(?:Rs\.?|INR|USD|EUR)))"
+                    r"\s*(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:/-)?"
                 ),
                 score=0.88,
             ),
             Pattern(
                 name="currency_suffix_amount",
-                regex=r"\b(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:INR|USD|EUR|Rs\.?)\b",
+                regex=(
+                    r"(?<!\d)(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+                    r"(?:\s*(?i:INR|USD|EUR|Rs\.?)\b|\s+(?i:rupees?|dollars?|euros?)\b|/-)"
+                ),
                 score=0.85,
             ),
         ],
         context=["total", "amount", "invoice", "payable", "due", "fee", "salary", "price", "cost", "balance"],
         supported_language="en",
+        name="AmountRecognizer",
     )
 
     api_key_recognizer = PatternRecognizer(
@@ -443,6 +452,7 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         ],
         context=["api", "key", "token", "secret", "credential", "bearer"],
         supported_language="en",
+        name="ApiKeyRecognizer",
     )
 
     secret_recognizer = PatternRecognizer(
@@ -466,6 +476,7 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         ],
         context=["secret", "password", "token", "jwt", "private", "dsn", "connection"],
         supported_language="en",
+        name="SecretRecognizer",
     )
 
     private_ip_recognizer = PatternRecognizer(
@@ -485,6 +496,30 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         ],
         context=["ip", "host", "server", "addr", "endpoint", "vpc"],
         supported_language="en",
+        name="PrivateIpRecognizer",
+    )
+
+    vehicle_reg_recognizer = PatternRecognizer(
+        supported_entity="VEHICLE_REG",
+        patterns=[
+            Pattern(
+                name="indian_vehicle_reg",
+                regex=(
+                    r"\b(?:AN|AP|AR|AS|BH|BR|CG|CH|DD|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|"
+                    r"MH|ML|MN|MP|MZ|NL|OD|OR|PB|PY|RJ|SK|TN|TR|TS|UK|UP|WB)"
+                    r"[\s\-]?\d{1,2}[\s\-]?[A-Z]{1,3}[\s\-]?\d{4}\b"
+                ),
+                score=0.85,
+            ),
+            Pattern(
+                name="uk_vehicle_reg",
+                regex=r"\b[A-Z]{2}\d{2}\s?[A-Z]{3}\b",
+                score=0.85,
+            ),
+        ],
+        context=["plate", "vehicle", "car", "reg", "registration", "number plate", "license plate"],
+        supported_language="en",
+        name="VehicleRegRecognizer",
     )
 
     return [
@@ -501,5 +536,6 @@ def build_custom_recognizers(internal_domains: Sequence[str] = ()) -> list[Entit
         SecretAssignmentRecognizer(),
         MedicalRecordRecognizer(),
         private_ip_recognizer,
+        vehicle_reg_recognizer,
         _build_internal_hostname_recognizer(internal_domains),
     ]

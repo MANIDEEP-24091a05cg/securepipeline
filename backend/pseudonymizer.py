@@ -28,6 +28,31 @@ class DetectionSpan:
     entity_type: str
     score: float
     protected: bool = False
+    recognizer_name: str = ""
+
+
+@dataclass(frozen=True)
+class CandidateDiagnostic:
+    """Diagnostic record for a candidate detection span (UI omits raw_value)."""
+
+    entity_type: str
+    recognizer_name: str
+    score: float
+    kept: bool
+    drop_reason: str | None = None
+    token: str | None = None
+    raw_value: str | None = None
+
+    def to_public_dict(self) -> dict[str, object]:
+        """Serialize diagnostic fields safe for API/UI display (never includes raw_value)."""
+        return {
+            "entity_type": self.entity_type,
+            "recognizer_name": self.recognizer_name,
+            "score": round(float(self.score), 4),
+            "kept": self.kept,
+            "drop_reason": self.drop_reason,
+            "token": self.token,
+        }
 
 
 @dataclass(frozen=True)
@@ -130,6 +155,11 @@ class Pseudonymizer:
         """Initialize the pseudonymizer with a Vault and leak-check score threshold."""
         self._vault = vault
         self._leak_check_threshold = leak_check_threshold
+
+    def tokenize_value(self, session_id: str, entity_type: str, raw_value: str) -> str:
+        """Store or recall a consistent [[TYPE_N]] token for a single extracted value."""
+        token, _ = self._vault.get_or_create_token(session_id, entity_type, raw_value)
+        return token
 
     def _replace_spans(
         self,
@@ -288,6 +318,8 @@ class Pseudonymizer:
         detect_fn: DetectorFn,
         leak_threshold: float | None = None,
         deny_terms: Sequence[str] = (),
+        pre_dropped_diagnostics: Sequence[CandidateDiagnostic] = (),
+        diagnostics_out: list[CandidateDiagnostic] | None = None,
     ) -> SanitizeResult:
         """Sanitize text in order: {{}} -> deny_terms -> vault recall -> detector -> leak check."""
         result, _ = self.sanitize_with_spans(
@@ -296,6 +328,8 @@ class Pseudonymizer:
             detect_fn=detect_fn,
             leak_threshold=leak_threshold,
             deny_terms=deny_terms,
+            pre_dropped_diagnostics=pre_dropped_diagnostics,
+            diagnostics_out=diagnostics_out,
         )
         return result
 
@@ -306,6 +340,8 @@ class Pseudonymizer:
         detect_fn: DetectorFn,
         leak_threshold: float | None = None,
         deny_terms: Sequence[str] = (),
+        pre_dropped_diagnostics: Sequence[CandidateDiagnostic] = (),
+        diagnostics_out: list[CandidateDiagnostic] | None = None,
     ) -> tuple[SanitizeResult, list[tuple[int, int, str]]]:
         """Sanitize text and also return original-text (start, end, token) spans where possible."""
         if not text:
@@ -318,26 +354,144 @@ class Pseudonymizer:
 
         # a. Manual overrides {{...}} -> [[MANUAL_N]]
         working = self._apply_manual_overrides(session_id, text, seen_tokens)
+        if diagnostics_out is not None:
+            for ref in seen_tokens.values():
+                val = self._vault.get_value(session_id, ref.token)
+                diagnostics_out.append(
+                    CandidateDiagnostic(
+                        entity_type=ref.type,
+                        recognizer_name="ManualOverride",
+                        score=1.0,
+                        kept=True,
+                        token=ref.token,
+                        raw_value=val,
+                    )
+                )
+        prior_tokens = set(seen_tokens.keys())
+
         # b. Explicit deny-list terms -> [[CUSTOM_N]]
         working = self._apply_deny_terms(session_id, working, deny_terms, seen_tokens)
+        if diagnostics_out is not None:
+            for tok, ref in seen_tokens.items():
+                if tok not in prior_tokens:
+                    diagnostics_out.append(
+                        CandidateDiagnostic(
+                            entity_type=ref.type,
+                            recognizer_name="DenyList",
+                            score=1.0,
+                            kept=True,
+                            token=ref.token,
+                            raw_value=self._vault.get_value(session_id, ref.token),
+                        )
+                    )
+            prior_tokens = set(seen_tokens.keys())
+
         # c. Vault recall for any previously masked value in this session
         working = self._apply_vault_recall(session_id, working, seen_tokens)
+        if diagnostics_out is not None:
+            for tok, ref in seen_tokens.items():
+                if tok not in prior_tokens:
+                    diagnostics_out.append(
+                        CandidateDiagnostic(
+                            entity_type=ref.type,
+                            recognizer_name="VaultRecall",
+                            score=1.0,
+                            kept=True,
+                            token=ref.token,
+                            raw_value=self._vault.get_value(session_id, ref.token),
+                        )
+                    )
 
         # d & e. Detector pass + overlap resolution on remaining unprotected text
-        pass1_spans = list(detect_fn(working)) + _existing_token_protected_spans(working)
+        detected_raw = list(detect_fn(working))
+        protected_pass1 = _existing_token_protected_spans(working) + [
+            s for s in detected_raw if s.protected
+        ]
+        pass1_spans = detected_raw + _existing_token_protected_spans(working)
         resolved_pass1 = resolve_overlaps(pass1_spans, text_length=len(working))
-        sanitized = self._replace_spans(session_id, working, resolved_pass1, seen_tokens)
+
+        # Capture token mapping per resolved span so diagnostics report exact assigned tokens.
+        span_tokens: dict[tuple[int, int, str], str] = {}
+        parts: list[str] = []
+        cursor = 0
+        for span in resolved_pass1:
+            if span.start < cursor:
+                continue
+            raw_value = working[span.start : span.end]
+            token, _ = self._vault.get_or_create_token(session_id, span.entity_type, raw_value)
+            parts.append(working[cursor : span.start])
+            parts.append(token)
+            cursor = span.end
+            span_tokens[(span.start, span.end, span.entity_type)] = token
+            if token not in seen_tokens:
+                seen_tokens[token] = TokenReference(
+                    type=_token_entity_type(token, span.entity_type),
+                    token=token,
+                )
+        parts.append(working[cursor:])
+        sanitized = "".join(parts) if resolved_pass1 else working
+
+        if diagnostics_out is not None:
+            diagnostics_out.extend(pre_dropped_diagnostics)
+            for cand in detected_raw:
+                if cand.protected:
+                    continue
+                key = (cand.start, cand.end, cand.entity_type)
+                rec_name = cand.recognizer_name or cand.entity_type
+                if key in span_tokens:
+                    diagnostics_out.append(
+                        CandidateDiagnostic(
+                            entity_type=cand.entity_type,
+                            recognizer_name=rec_name,
+                            score=cand.score,
+                            kept=True,
+                            drop_reason=None,
+                            token=span_tokens[key],
+                            raw_value=working[cand.start : cand.end],
+                        )
+                    )
+                else:
+                    overlapped_protected = any(
+                        _overlaps(cand.start, cand.end, p.start, p.end)
+                        for p in protected_pass1
+                    )
+                    diagnostics_out.append(
+                        CandidateDiagnostic(
+                            entity_type=cand.entity_type,
+                            recognizer_name=rec_name,
+                            score=cand.score,
+                            kept=False,
+                            drop_reason="protected span" if overlapped_protected else "lost overlap",
+                            token=None,
+                            raw_value=working[cand.start : cand.end],
+                        )
+                    )
 
         # Leak check pass on outgoing text using the same threshold
+        pass2_detected = list(detect_fn(sanitized))
         pass2_raw = [
             s
-            for s in detect_fn(sanitized)
+            for s in pass2_detected
             if s.protected or s.score >= effective_threshold
         ]
         pass2_spans = pass2_raw + _existing_token_protected_spans(sanitized)
         resolved_pass2 = resolve_overlaps(pass2_spans, text_length=len(sanitized))
         if resolved_pass2:
+            prior_pass2 = set(seen_tokens.keys())
             sanitized = self._replace_spans(session_id, sanitized, resolved_pass2, seen_tokens)
+            if diagnostics_out is not None:
+                for tok, ref in seen_tokens.items():
+                    if tok not in prior_pass2:
+                        diagnostics_out.append(
+                            CandidateDiagnostic(
+                                entity_type=ref.type,
+                                recognizer_name="LeakCheck",
+                                score=effective_threshold,
+                                kept=True,
+                                token=ref.token,
+                                raw_value=self._vault.get_value(session_id, ref.token),
+                            )
+                        )
 
         # Map each stored vaulted value found in the original text to its token for box masking.
         original_spans: list[tuple[int, int, str]] = []

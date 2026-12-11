@@ -205,3 +205,172 @@ def test_pdf_upload_returns_page_count_extracted_chars_full_text_and_ocr_fallbac
     assert "SBIN0001234" not in body["sanitized_text"]
     assert "[[BANK_ACCOUNT_1]]" in body["sanitized_text"]
     assert "[[IFSC_1]]" in body["sanitized_text"]
+
+
+def test_streamlit_typed_chat_input_wiretap_and_normal_views(
+    tmp_path: Path, shared_detector: SensitiveDataDetector, monkeypatch
+) -> None:
+    """Typed st.chat_input goes through send_message() and renders restored answer left, sanitized prompt right."""
+    from streamlit.testing.v1 import AppTest
+
+    import frontend.app as fe_app
+
+    settings = _test_settings(tmp_path)
+
+    class _MockGem:
+        def __init__(self) -> None:
+            self.models = self
+
+        def generate_content(self, **kwargs):
+            return SimpleNamespace(text="Approved payment to [[PERSON_1]] for [[AMOUNT_1]].")
+
+    app = create_app(
+        settings=settings,
+        detector=shared_detector,
+        llm_client=LLMClient(settings, gemini_client=_MockGem(), groq_client=None),
+    )
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            fe_app.httpx,
+            "post",
+            lambda url, **kw: client.post(
+                url.removeprefix(fe_app.BACKEND_URL),
+                json=kw.get("json"),
+                data=kw.get("data"),
+                files=kw.get("files"),
+            ),
+        )
+        monkeypatch.setattr(
+            fe_app.httpx,
+            "get",
+            lambda url, **kw: client.get(url.removeprefix(fe_app.BACKEND_URL)),
+        )
+        monkeypatch.setattr(
+            fe_app.httpx,
+            "delete",
+            lambda url, **kw: client.delete(url.removeprefix(fe_app.BACKEND_URL)),
+        )
+
+        at = AppTest.from_file(str(BASE_DIR / "frontend" / "app.py"), default_timeout=30)
+        at.run()
+
+        # Enable Wiretap view toggle (index 1 in main/sidebar toggles: 0=GLiNER, 1=Wiretap view)
+        wiretap_toggle = [t for t in at.toggle if t.label == "Wiretap view"][0]
+        wiretap_toggle.set_value(True).run()
+
+        # Type a sensitive message into st.chat_input and submit
+        typed_msg = "Calculate 18% GST for Vikram Rao on ₹1,25,000.50."
+        at.chat_input[0].set_value(typed_msg).run()
+
+        assert not at.exception
+        messages = at.session_state["messages"]
+        assert len(messages) == 1
+        ex = messages[0]
+        for key in (
+            "user_text",
+            "sanitized_prompt",
+            "answer",
+            "raw_llm_response",
+            "entities",
+            "calculations",
+            "notice",
+        ):
+            assert key in ex
+
+        assert ex["user_text"] == typed_msg
+        assert "[[PERSON_1]]" in ex["sanitized_prompt"]
+        assert "[[AMOUNT_1]]" in ex["sanitized_prompt"]
+        assert "Vikram Rao" not in ex["sanitized_prompt"]
+        assert "1,25,000.50" not in ex["sanitized_prompt"]
+        assert ex["answer"] == "Approved payment to Vikram Rao for ₹1,25,000.50."
+        assert ex["raw_llm_response"] == "Approved payment to [[PERSON_1]] for [[AMOUNT_1]]."
+
+        # Inspect rendered Wiretap columns in Streamlit AppTest
+        all_markdown = "\n".join(m.value for m in at.markdown)
+        assert "👤 Your view" in all_markdown
+        assert "☁️ What the cloud saw" in all_markdown
+        # Cloud column HTML has tokens, never raw values
+        cloud_htmls = [m.value for m in at.markdown if "[[PERSON_1]]" in m.value]
+        assert len(cloud_htmls) >= 2
+        for chunk in cloud_htmls:
+            assert "Vikram Rao" not in chunk
+            assert "1,25,000.50" not in chunk
+
+        # Left column chat messages contain restored user_text & answer (via st.write -> markdown)
+        left_texts = [
+            m.value
+            for m in at.main.markdown
+            if "Approved payment to Vikram Rao for ₹1,25,000.50." in m.value
+        ]
+        assert len(left_texts) == 1
+
+        # Toggle Wiretap view OFF and verify normal view renders user_text and restored answer
+        wiretap_toggle_off = [t for t in at.toggle if t.label == "Wiretap view"][0]
+        wiretap_toggle_off.set_value(False).run()
+        assert not at.exception
+        normal_texts = [
+            m.value
+            for m in at.main.markdown
+            if "Approved payment to Vikram Rao for ₹1,25,000.50." in m.value
+        ]
+        assert len(normal_texts) == 1
+
+
+@pytest.mark.parametrize(
+    "amount_expr",
+    [
+        "₹4000",
+        "Rs 4000",
+        "Rs. 4,000",
+        "INR 4000",
+        "$4000",
+        "USD 4000",
+        "€4000",
+        "4000 rupees",
+        "4000 rs",
+        "4,000/-",
+        "4000 INR",
+        "4000 dollars",
+        "4000 USD",
+        "4000 euros",
+        "1,25,000.50 rupees",
+        "Rs. 1,25,000/-",
+        "4000 Rupees",
+        "4000 RUPEES",
+    ],
+)
+def test_amount_formats_detected_above_medium_threshold_in_non_code_modes(
+    shared_detector: SensitiveDataDetector, amount_expr: str
+) -> None:
+    """All prefix, suffix, Indian-grouped, /- and case variants detect as AMOUNT >= 0.6 outside code mode."""
+    sentence = f"I have {amount_expr}. Can I buy a game?"
+    for mode in ("general", "finance", "legal", "medical"):
+        spans = shared_detector.detect(sentence, mode=mode, score_threshold=0.6)
+        amount_spans = [s for s in spans if s.entity_type == "AMOUNT" and s.score >= 0.6]
+        assert amount_spans, f"Expected AMOUNT >= 0.6 for {amount_expr!r} in mode={mode}"
+        matched = sentence[amount_spans[0].start : amount_spans[0].end]
+        assert matched == amount_expr
+
+    # Disabled in code mode
+    code_spans = shared_detector.detect(sentence, mode="code", score_threshold=0.6)
+    assert not any(s.entity_type == "AMOUNT" for s in code_spans)
+
+
+@pytest.mark.parametrize(
+    "non_amount_text",
+    [
+        "My game ID is 4000 and I want 3 copies.",
+        "Notice under Section 138 of the Negotiable Instruments Act.",
+        "Filed in the year 2024 with reference 12345.",
+    ],
+)
+def test_bare_numbers_sections_and_years_not_detected_as_amount(
+    shared_detector: SensitiveDataDetector, non_amount_text: str
+) -> None:
+    """Bare numbers, legal section numbers, and years must never be detected as AMOUNT."""
+    for mode in ("general", "finance", "legal", "medical"):
+        spans = shared_detector.detect(non_amount_text, mode=mode, score_threshold=0.4)
+        assert not any(s.entity_type == "AMOUNT" for s in spans), (
+            f"False AMOUNT detected in {non_amount_text!r} (mode={mode})"
+        )

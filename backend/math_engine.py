@@ -21,7 +21,7 @@ _PREFIX_AMOUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _SUFFIX_AMOUNT_RE = re.compile(
-    r"^\s*(?P<num>(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?P<cur>INR|USD|EUR|Rs\.?)\s*$",
+    r"^\s*(?P<num>(?:\d{1,2}(?:,\d{2})*,\d{3}|\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*(?P<cur>INR|USD|EUR|Rs\.?|rupees?|dollars?|euros?)|(?P<slash>/-))\s*$",
     re.IGNORECASE,
 )
 
@@ -61,12 +61,19 @@ def _classify_currency(raw_cur: str) -> tuple[str, str]:
     """Map a raw currency string to (currency_family, display_prefix)."""
     cleaned = raw_cur.strip()
     lowered = cleaned.lower().rstrip(".")
-    if lowered in {"₹", "rs", "inr"} or cleaned == "₹":
-        symbol = "₹" if cleaned == "₹" else ("INR " if lowered == "inr" else "Rs. ")
+    if lowered in {"₹", "rs", "inr", "rupee", "rupees", "/-"} or cleaned == "₹":
+        if cleaned == "₹":
+            symbol = "₹"
+        elif lowered == "inr":
+            symbol = "INR "
+        elif lowered in {"rupee", "rupees", "/-"}:
+            symbol = "₹"
+        else:
+            symbol = "Rs. "
         return "INR", symbol
-    if lowered in {"$", "usd"} or cleaned == "$":
+    if lowered in {"$", "usd", "dollar", "dollars"} or cleaned == "$":
         return "USD", "$"
-    if lowered in {"€", "eur"} or cleaned == "€":
+    if lowered in {"€", "eur", "euro", "euros"} or cleaned == "€":
         return "EUR", "€"
     raise ValueError("Unsupported currency format")
 
@@ -80,7 +87,8 @@ def parse_amount(raw: str) -> ParsedAmount:
     if not match:
         raise ValueError("Could not parse vaulted amount string")
 
-    family, symbol = _classify_currency(match.group("cur"))
+    cur_token = match.groupdict().get("cur") or match.groupdict().get("slash") or ""
+    family, symbol = _classify_currency(cur_token)
     numeric_str = match.group("num").replace(",", "")
     value = float(numeric_str)
     if not math.isfinite(value):

@@ -11,7 +11,7 @@ from typing import Any
 from presidio_analyzer import AnalyzerEngine, RecognizerRegistry
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 
-from backend.pseudonymizer import DetectionSpan
+from backend.pseudonymizer import CandidateDiagnostic, DetectionSpan
 from backend.recognizers import build_custom_recognizers, find_legal_protected_spans
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,7 @@ _FULL_ENTITY_SET: tuple[str, ...] = (
     "SECRET",
     "MEDICAL_RECORD_NO",
     "INTERNAL_HOSTNAME",
+    "VEHICLE_REG",
 )
 
 _CODE_ENTITY_SET: tuple[str, ...] = (
@@ -228,20 +229,21 @@ class SensitiveDataDetector:
                     end=int(pred["end"]),
                     entity_type=mapped_type,
                     score=float(pred.get("score", 0.6)),
+                    recognizer_name="GLiNER",
                 )
             )
         return spans
 
-    def detect(
+    def detect_with_diagnostics(
         self,
         text: str,
         mode: str | DomainMode = DomainMode.GENERAL,
         use_gliner: bool = False,
         score_threshold: float | None = None,
-    ) -> list[DetectionSpan]:
-        """Detect sensitive entities (and legal protected spans in legal mode) in text."""
+    ) -> tuple[list[DetectionSpan], list[CandidateDiagnostic]]:
+        """Run detection returning (kept_candidates, dropped_diagnostics) using Presidio decision process."""
         if not text:
-            return []
+            return [], []
 
         domain_mode = parse_mode(mode)
         active_entities = list(MODE_ENTITIES[domain_mode])
@@ -253,71 +255,129 @@ class SensitiveDataDetector:
             text=text,
             language="en",
             entities=active_entities,
-            score_threshold=effective_threshold,
+            score_threshold=0.0,
+            return_decision_process=True,
         )
 
         email_intervals = [
-            (r.start, r.end) for r in raw_results if r.entity_type == "EMAIL_ADDRESS"
+            (r.start, r.end)
+            for r in raw_results
+            if r.entity_type == "EMAIL_ADDRESS" and float(r.score) >= effective_threshold
         ]
 
         spans: list[DetectionSpan] = []
+        dropped: list[CandidateDiagnostic] = []
+
         for res in raw_results:
             matched_text = text[res.start : res.end]
+            score = float(res.score)
+            rec_name = (
+                getattr(getattr(res, "analysis_explanation", None), "recognizer", None)
+                or "PresidioRecognizer"
+            )
 
-            # Keep dates only when accompanied by DOB/birth context.
+            drop_reason: str | None = None
             if res.entity_type == "DATE_TIME" and not self._has_dob_context(text, res.start, res.end):
-                continue
-
-            # Never mask loopback addresses or localhost.
-            if res.entity_type == "IP_ADDRESS" and matched_text.strip().lower() in _LOOPBACK_HOSTS:
-                continue
-
-            # Ignore ID field-label words mistakenly tagged as PERSON by small NER models.
-            if (
+                drop_reason = "non-dob date"
+            elif res.entity_type == "IP_ADDRESS" and matched_text.strip().lower() in _LOOPBACK_HOSTS:
+                drop_reason = "loopback"
+            elif (
                 res.entity_type == "PERSON"
                 and matched_text.strip().rstrip(":").lower() in _FIELD_LABEL_FALSE_POSITIVES
             ):
-                continue
-
-            # Let EMAIL_ADDRESS win cleanly over an overlapping INTERNAL_HOSTNAME sub-span.
-            if res.entity_type == "INTERNAL_HOSTNAME" and any(
+                drop_reason = "field label"
+            elif res.entity_type == "INTERNAL_HOSTNAME" and any(
                 e_start <= res.start and res.end <= e_end for e_start, e_end in email_intervals
             ):
-                continue
-
-            # In medical mode, preserve medications/clinical terms mistakenly tagged as PERSON/LOCATION.
-            if domain_mode == DomainMode.MEDICAL and res.entity_type in {"PERSON", "LOCATION"}:
+                drop_reason = "email sub-span"
+            elif domain_mode == DomainMode.MEDICAL and res.entity_type in {"PERSON", "LOCATION"}:
                 med_slice = text[res.start : min(len(text), res.end + 15)]
                 if _MED_DOSAGE_INLINE_RE.search(med_slice):
-                    continue
+                    drop_reason = "medical clinical term"
+
+            if drop_reason is not None:
+                if score > 0.0:
+                    dropped.append(
+                        CandidateDiagnostic(
+                            entity_type=res.entity_type,
+                            recognizer_name=str(rec_name),
+                            score=score,
+                            kept=False,
+                            drop_reason=drop_reason,
+                            raw_value=matched_text,
+                        )
+                    )
+                continue
+
+            if score < effective_threshold:
+                if score > 0.0:
+                    dropped.append(
+                        CandidateDiagnostic(
+                            entity_type=res.entity_type,
+                            recognizer_name=str(rec_name),
+                            score=score,
+                            kept=False,
+                            drop_reason="below threshold",
+                            raw_value=matched_text,
+                        )
+                    )
+                continue
 
             spans.append(
                 DetectionSpan(
                     start=res.start,
                     end=res.end,
                     entity_type=res.entity_type,
-                    score=float(res.score),
+                    score=score,
+                    recognizer_name=str(rec_name),
                 )
             )
 
-        if domain_mode == DomainMode.MEDICAL and effective_threshold <= 0.85:
+        if domain_mode == DomainMode.MEDICAL:
             for match in _PATIENT_NAME_FIELD_RE.finditer(text):
-                spans.append(
-                    DetectionSpan(
-                        start=match.start(1),
-                        end=match.end(1),
-                        entity_type="PERSON",
-                        score=0.85,
+                if effective_threshold <= 0.85:
+                    spans.append(
+                        DetectionSpan(
+                            start=match.start(1),
+                            end=match.end(1),
+                            entity_type="PERSON",
+                            score=0.85,
+                            recognizer_name="PatientNameFieldRecognizer",
+                        )
                     )
-                )
+                else:
+                    dropped.append(
+                        CandidateDiagnostic(
+                            entity_type="PERSON",
+                            recognizer_name="PatientNameFieldRecognizer",
+                            score=0.85,
+                            kept=False,
+                            drop_reason="below threshold",
+                            raw_value=match.group(1),
+                        )
+                    )
 
         if use_gliner:
             if self._gliner is None:
                 logger.warning("GLiNER requested for detection, but GLiNER model was not loaded at startup.")
             else:
-                spans.extend(
-                    self._detect_gliner(text, domain_mode, score_threshold=effective_threshold)
+                gliner_spans = self._detect_gliner(
+                    text, domain_mode, score_threshold=min(0.25, effective_threshold)
                 )
+                for gs in gliner_spans:
+                    if gs.score < effective_threshold:
+                        dropped.append(
+                            CandidateDiagnostic(
+                                entity_type=gs.entity_type,
+                                recognizer_name="GLiNER",
+                                score=gs.score,
+                                kept=False,
+                                drop_reason="below threshold",
+                                raw_value=text[gs.start : gs.end],
+                            )
+                        )
+                    else:
+                        spans.append(gs)
 
         if domain_mode == DomainMode.LEGAL:
             for p_start, p_end in find_legal_protected_spans(text):
@@ -328,7 +388,24 @@ class SensitiveDataDetector:
                         entity_type="LEGAL_REFERENCE",
                         score=1.0,
                         protected=True,
+                        recognizer_name="LegalProtectedRecognizer",
                     )
                 )
 
+        return spans, dropped
+
+    def detect(
+        self,
+        text: str,
+        mode: str | DomainMode = DomainMode.GENERAL,
+        use_gliner: bool = False,
+        score_threshold: float | None = None,
+    ) -> list[DetectionSpan]:
+        """Detect sensitive entities (and legal protected spans in legal mode) in text."""
+        spans, _ = self.detect_with_diagnostics(
+            text=text,
+            mode=mode,
+            use_gliner=use_gliner,
+            score_threshold=score_threshold,
+        )
         return spans

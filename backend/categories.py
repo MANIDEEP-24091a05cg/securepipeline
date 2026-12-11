@@ -59,6 +59,8 @@ ENTITY_TO_CATEGORY: dict[str, str] = {
     "AADHAAR": "identity",
     "PAN": "identity",
     "ORGANIZATION": "identity",
+    "VEHICLE_REG": "identity",
+    "FACE": "identity",
     # Financial
     "AMOUNT": "financial",
     "BANK_ACCOUNT": "financial",
@@ -78,6 +80,9 @@ ENTITY_TO_CATEGORY: dict[str, str] = {
     # Custom / manual
     "CUSTOM": "custom",
     "MANUAL": "custom",
+    "MANUAL_REGION": "custom",
+    "QR": "other",
+    "BARCODE": "other",
 }
 
 
