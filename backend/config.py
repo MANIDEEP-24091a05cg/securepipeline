@@ -43,8 +43,8 @@ class Settings:
 
 
 def load_settings(env_path: Path | None = None) -> Settings:
-    """Load settings from the specified .env file (or project root .env) and environment."""
-    target_env = env_path if env_path is not None else BASE_DIR / ".env"
+    """Load settings from an absolute .env path rooted at BASE_DIR (independent of cwd)."""
+    target_env = (env_path if env_path is not None else BASE_DIR / ".env").resolve()
     if target_env.exists():
         load_dotenv(dotenv_path=target_env, override=False)
 
@@ -56,10 +56,11 @@ def load_settings(env_path: Path | None = None) -> Settings:
         data_dir=data_dir,
         db_path=db_path,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite",
         groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
-        groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-        or "llama-3.3-70b-versatile",
+        groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+        or "openai/gpt-oss-120b",
         vault_key=os.getenv("VAULT_KEY", "").strip(),
         internal_domains=_parse_csv(os.getenv("INTERNAL_DOMAINS")),
         tesseract_cmd=os.getenv("TESSERACT_CMD", DEFAULT_TESSERACT_CMD).strip()

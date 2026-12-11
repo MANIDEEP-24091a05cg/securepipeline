@@ -1,0 +1,24 @@
+DISCHARGE SUMMARY - SYNTHETIC TEST RECORD
+
+Patient Name: Priya Nair
+MRN: MRN-2025-88412
+DOB: 05/04/1990
+Contact: +91-9876501234
+Emergency Email: priya.family@example.com
+
+Admission Date: 02/03/2026
+Discharge Date: 06/03/2026
+
+Primary Diagnosis:
+- Type 2 diabetes mellitus (uncontrolled)
+- Essential hypertension
+
+Presenting Symptoms:
+- Persistent fatigue, mild dizziness, and polydipsia for 3 weeks.
+
+Medications Prescribed on Discharge:
+1. Metformin 500mg twice daily after meals
+2. Amlodipine 5mg once daily in the morning
+
+Follow-up Instructions:
+Monitor fasting blood glucose daily and return to outpatient clinic after 14 days.

@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 TOLERANT_TOKEN_RE = re.compile(r"\[\[\s*([A-Za-z][A-Za-z0-9_]*?)\s*_\s*(\d+)\s*\]\]")
 # Matches exact canonical placeholders already present in text so we never double-mask them.
 CANONICAL_TOKEN_RE = re.compile(r"\[\[[A-Z][A-Z0-9_]*_\d+\]\]")
+# Matches user manual override spans wrapped in {{ ... }}.
+MANUAL_OVERRIDE_RE = re.compile(r"\{\{([^{}]+?)\}\}")
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,23 @@ def _existing_token_protected_spans(text: str) -> list[DetectionSpan]:
     ]
 
 
+def _build_whole_term_pattern(term: str) -> re.Pattern[str] | None:
+    """Build a case-insensitive regex matching term on whole-word boundaries where applicable."""
+    parts = term.strip().split()
+    if not parts:
+        return None
+    body = r"\s+".join(re.escape(part) for part in parts)
+    prefix = r"(?<!\w)" if (parts[0][0].isalnum() or parts[0][0] == "_") else ""
+    suffix = r"(?!\w)" if (parts[-1][-1].isalnum() or parts[-1][-1] == "_") else ""
+    return re.compile(f"{prefix}{body}{suffix}", re.IGNORECASE)
+
+
+def _token_entity_type(token: str, fallback: str) -> str:
+    """Extract entity type from canonical token format [[TYPE_N]]."""
+    match = TOKEN_PARSE_RE.match(token)
+    return match.group(1) if match else fallback
+
+
 class Pseudonymizer:
     """Coordinates span replacement, leak checking, and tolerant restoration using a Vault."""
 
@@ -134,10 +153,131 @@ class Pseudonymizer:
             parts.append(token)
             cursor = span.end
             if token not in seen_tokens:
-                match = TOKEN_PARSE_RE.match(token)
-                resolved_type = match.group(1) if match else span.entity_type
-                seen_tokens[token] = TokenReference(type=resolved_type, token=token)
+                seen_tokens[token] = TokenReference(
+                    type=_token_entity_type(token, span.entity_type),
+                    token=token,
+                )
 
+        parts.append(text[cursor:])
+        return "".join(parts)
+
+    def _apply_manual_overrides(
+        self,
+        session_id: str,
+        text: str,
+        seen_tokens: dict[str, TokenReference],
+    ) -> str:
+        """Replace {{value}} manual overrides with [[MANUAL_N]], removing braces."""
+        protected = _existing_token_protected_spans(text)
+        parts: list[str] = []
+        cursor = 0
+
+        for match in MANUAL_OVERRIDE_RE.finditer(text):
+            if any(_overlaps(match.start(), match.end(), p.start, p.end) for p in protected):
+                continue
+            inner = match.group(1).strip()
+            if not inner:
+                continue
+            token, _ = self._vault.get_or_create_token(session_id, "MANUAL", inner)
+            parts.append(text[cursor : match.start()])
+            parts.append(token)
+            cursor = match.end()
+            if token not in seen_tokens:
+                seen_tokens[token] = TokenReference(
+                    type=_token_entity_type(token, "MANUAL"),
+                    token=token,
+                )
+
+        if cursor == 0:
+            return text
+        parts.append(text[cursor:])
+        return "".join(parts)
+
+    def _apply_deny_terms(
+        self,
+        session_id: str,
+        text: str,
+        deny_terms: Sequence[str],
+        seen_tokens: dict[str, TokenReference],
+    ) -> str:
+        """Replace case-insensitive whole-word deny_terms with [[CUSTOM_N]]."""
+        cleaned_terms = sorted(
+            {t.strip() for t in deny_terms if t and t.strip()},
+            key=len,
+            reverse=True,
+        )
+        if not cleaned_terms:
+            return text
+
+        spans: list[DetectionSpan] = list(_existing_token_protected_spans(text))
+        for term in cleaned_terms:
+            pattern = _build_whole_term_pattern(term)
+            if pattern is None:
+                continue
+            for match in pattern.finditer(text):
+                spans.append(
+                    DetectionSpan(
+                        start=match.start(),
+                        end=match.end(),
+                        entity_type="CUSTOM",
+                        score=1.0,
+                    )
+                )
+
+        resolved = resolve_overlaps(spans, text_length=len(text))
+        return self._replace_spans(session_id, text, resolved, seen_tokens)
+
+    def _apply_vault_recall(
+        self,
+        session_id: str,
+        text: str,
+        seen_tokens: dict[str, TokenReference],
+    ) -> str:
+        """Mask any previously vaulted value for this session wherever it reappears."""
+        token_map = self._vault.get_session_map(session_id)
+        if not token_map:
+            return text
+
+        ordered_entries = sorted(
+            token_map.items(),
+            key=lambda item: len(item[1]),
+            reverse=True,
+        )
+
+        protected = _existing_token_protected_spans(text)
+        candidates: list[tuple[int, int, str]] = []
+        for token, raw_value in ordered_entries:
+            pattern = _build_whole_term_pattern(raw_value)
+            if pattern is None:
+                continue
+            for match in pattern.finditer(text):
+                if any(_overlaps(match.start(), match.end(), p.start, p.end) for p in protected):
+                    continue
+                candidates.append((match.start(), match.end(), token))
+
+        if not candidates:
+            return text
+
+        # Prefer longer spans first, then earlier start, avoiding overlaps.
+        candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
+        accepted: list[tuple[int, int, str]] = []
+        for start, end, token in candidates:
+            if any(_overlaps(start, end, a_start, a_end) for a_start, a_end, _ in accepted):
+                continue
+            accepted.append((start, end, token))
+
+        accepted.sort(key=lambda item: item[0])
+        parts: list[str] = []
+        cursor = 0
+        for start, end, token in accepted:
+            parts.append(text[cursor:start])
+            parts.append(token)
+            cursor = end
+            if token not in seen_tokens:
+                seen_tokens[token] = TokenReference(
+                    type=_token_entity_type(token, "CUSTOM"),
+                    token=token,
+                )
         parts.append(text[cursor:])
         return "".join(parts)
 
@@ -146,32 +286,78 @@ class Pseudonymizer:
         session_id: str,
         text: str,
         detect_fn: DetectorFn,
+        leak_threshold: float | None = None,
+        deny_terms: Sequence[str] = (),
     ) -> SanitizeResult:
-        """Sanitize text with detect_fn and perform a mandatory second-pass leak check."""
+        """Sanitize text in order: {{}} -> deny_terms -> vault recall -> detector -> leak check."""
+        result, _ = self.sanitize_with_spans(
+            session_id=session_id,
+            text=text,
+            detect_fn=detect_fn,
+            leak_threshold=leak_threshold,
+            deny_terms=deny_terms,
+        )
+        return result
+
+    def sanitize_with_spans(
+        self,
+        session_id: str,
+        text: str,
+        detect_fn: DetectorFn,
+        leak_threshold: float | None = None,
+        deny_terms: Sequence[str] = (),
+    ) -> tuple[SanitizeResult, list[tuple[int, int, str]]]:
+        """Sanitize text and also return original-text (start, end, token) spans where possible."""
         if not text:
-            return SanitizeResult(sanitized_text=text, entities=[])
+            return SanitizeResult(sanitized_text=text, entities=[]), []
 
         seen_tokens: dict[str, TokenReference] = {}
+        effective_threshold = (
+            self._leak_check_threshold if leak_threshold is None else leak_threshold
+        )
 
-        # Pass 1: protect existing tokens, resolve overlaps, and mask detected spans.
-        pass1_spans = list(detect_fn(text)) + _existing_token_protected_spans(text)
-        resolved_pass1 = resolve_overlaps(pass1_spans, text_length=len(text))
-        sanitized = self._replace_spans(session_id, text, resolved_pass1, seen_tokens)
+        # a. Manual overrides {{...}} -> [[MANUAL_N]]
+        working = self._apply_manual_overrides(session_id, text, seen_tokens)
+        # b. Explicit deny-list terms -> [[CUSTOM_N]]
+        working = self._apply_deny_terms(session_id, working, deny_terms, seen_tokens)
+        # c. Vault recall for any previously masked value in this session
+        working = self._apply_vault_recall(session_id, working, seen_tokens)
 
-        # Pass 2 (Leak check): re-run detector on outgoing text and mask anything >= threshold.
+        # d & e. Detector pass + overlap resolution on remaining unprotected text
+        pass1_spans = list(detect_fn(working)) + _existing_token_protected_spans(working)
+        resolved_pass1 = resolve_overlaps(pass1_spans, text_length=len(working))
+        sanitized = self._replace_spans(session_id, working, resolved_pass1, seen_tokens)
+
+        # Leak check pass on outgoing text using the same threshold
         pass2_raw = [
             s
             for s in detect_fn(sanitized)
-            if s.protected or s.score >= self._leak_check_threshold
+            if s.protected or s.score >= effective_threshold
         ]
         pass2_spans = pass2_raw + _existing_token_protected_spans(sanitized)
         resolved_pass2 = resolve_overlaps(pass2_spans, text_length=len(sanitized))
         if resolved_pass2:
             sanitized = self._replace_spans(session_id, sanitized, resolved_pass2, seen_tokens)
 
-        return SanitizeResult(
-            sanitized_text=sanitized,
-            entities=list(seen_tokens.values()),
+        # Map each stored vaulted value found in the original text to its token for box masking.
+        original_spans: list[tuple[int, int, str]] = []
+        token_map = self._vault.get_session_map(session_id)
+        for token_ref in seen_tokens.values():
+            raw_val = token_map.get(token_ref.token)
+            if not raw_val:
+                continue
+            pattern = _build_whole_term_pattern(raw_val)
+            if pattern is None:
+                continue
+            for match in pattern.finditer(text):
+                original_spans.append((match.start(), match.end(), token_ref.token))
+
+        return (
+            SanitizeResult(
+                sanitized_text=sanitized,
+                entities=list(seen_tokens.values()),
+            ),
+            original_spans,
         )
 
     def restore(self, session_id: str, text: str) -> str:

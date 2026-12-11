@@ -83,17 +83,29 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _FIELD_LABEL_FALSE_POSITIVES = frozenset(
     {"aadhaar", "aadhar", "gstin", "pan", "ifsc", "upi", "mrn", "uhid", "dob"}
 )
+_MED_DOSAGE_FOLLOW_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|units?|tabs?|tablets?|caps?|capsules?)\b",
+    re.IGNORECASE,
+)
+_MED_DOSAGE_INLINE_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|units?|tabs?|tablets?|caps?|capsules?)\b",
+    re.IGNORECASE,
+)
+_PATIENT_NAME_FIELD_RE = re.compile(
+    r"(?im)^[ \t]*(?:patient\s+name|patient)[ \t]*:[ \t]*([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,2})\b"
+)
 
 # GLiNER entity labels used only when use_gliner=True; medical mode keeps diagnoses/medications unmasked.
 _GLINER_DEFAULT_LABELS: dict[str, str] = {
     "person": "PERSON",
     "address": "LOCATION",
-    "organization": "LOCATION",
+    "organization": "ORGANIZATION",
 }
 _GLINER_MEDICAL_LABELS: dict[str, str] = {
     "person": "PERSON",
     "patient": "PERSON",
     "doctor": "PERSON",
+    "hospital": "HOSPITAL",
     "address": "LOCATION",
 }
 
@@ -160,9 +172,21 @@ class SensitiveDataDetector:
 
         self._gliner: Any = None
         if load_gliner:
-            from gliner import GLiNER
+            try:
+                from gliner import GLiNER
 
-            self._gliner = GLiNER.from_pretrained(gliner_model_name)
+                try:
+                    self._gliner = GLiNER.from_pretrained(
+                        gliner_model_name, local_files_only=True
+                    )
+                except Exception:
+                    self._gliner = GLiNER.from_pretrained(gliner_model_name)
+            except Exception as exc:
+                logger.warning(
+                    "Could not load GLiNER model '%s' at startup (%s); GLiNER toggle disabled.",
+                    gliner_model_name,
+                    type(exc).__name__,
+                )
 
     def _has_dob_context(self, text: str, start: int, end: int) -> bool:
         """Return True if a DATE_TIME span is preceded by DOB/birth context or immediately tagged (DOB)."""
@@ -177,7 +201,12 @@ class SensitiveDataDetector:
         suffix = text[end : min(len(text), end + 16)]
         return bool(_DOB_SUFFIX_RE.match(suffix))
 
-    def _detect_gliner(self, text: str, mode: DomainMode) -> list[DetectionSpan]:
+    def _detect_gliner(
+        self,
+        text: str,
+        mode: DomainMode,
+        score_threshold: float = 0.5,
+    ) -> list[DetectionSpan]:
         """Run optional GLiNER pass when loaded and requested (never in code mode)."""
         if self._gliner is None or mode == DomainMode.CODE:
             return []
@@ -185,7 +214,9 @@ class SensitiveDataDetector:
         label_map = (
             _GLINER_MEDICAL_LABELS if mode == DomainMode.MEDICAL else _GLINER_DEFAULT_LABELS
         )
-        predictions = self._gliner.predict_entities(text, list(label_map.keys()), threshold=0.5)
+        predictions = self._gliner.predict_entities(
+            text, list(label_map.keys()), threshold=score_threshold
+        )
         spans: list[DetectionSpan] = []
         for pred in predictions:
             mapped_type = label_map.get(str(pred.get("label", "")).lower())
@@ -206,6 +237,7 @@ class SensitiveDataDetector:
         text: str,
         mode: str | DomainMode = DomainMode.GENERAL,
         use_gliner: bool = False,
+        score_threshold: float | None = None,
     ) -> list[DetectionSpan]:
         """Detect sensitive entities (and legal protected spans in legal mode) in text."""
         if not text:
@@ -213,12 +245,15 @@ class SensitiveDataDetector:
 
         domain_mode = parse_mode(mode)
         active_entities = list(MODE_ENTITIES[domain_mode])
+        effective_threshold = (
+            self._min_score if score_threshold is None else score_threshold
+        )
 
         raw_results = self._analyzer.analyze(
             text=text,
             language="en",
             entities=active_entities,
-            score_threshold=self._min_score,
+            score_threshold=effective_threshold,
         )
 
         email_intervals = [
@@ -250,6 +285,12 @@ class SensitiveDataDetector:
             ):
                 continue
 
+            # In medical mode, preserve medications/clinical terms mistakenly tagged as PERSON/LOCATION.
+            if domain_mode == DomainMode.MEDICAL and res.entity_type in {"PERSON", "LOCATION"}:
+                med_slice = text[res.start : min(len(text), res.end + 15)]
+                if _MED_DOSAGE_INLINE_RE.search(med_slice):
+                    continue
+
             spans.append(
                 DetectionSpan(
                     start=res.start,
@@ -259,11 +300,24 @@ class SensitiveDataDetector:
                 )
             )
 
+        if domain_mode == DomainMode.MEDICAL and effective_threshold <= 0.85:
+            for match in _PATIENT_NAME_FIELD_RE.finditer(text):
+                spans.append(
+                    DetectionSpan(
+                        start=match.start(1),
+                        end=match.end(1),
+                        entity_type="PERSON",
+                        score=0.85,
+                    )
+                )
+
         if use_gliner:
             if self._gliner is None:
                 logger.warning("GLiNER requested for detection, but GLiNER model was not loaded at startup.")
             else:
-                spans.extend(self._detect_gliner(text, domain_mode))
+                spans.extend(
+                    self._detect_gliner(text, domain_mode, score_threshold=effective_threshold)
+                )
 
         if domain_mode == DomainMode.LEGAL:
             for p_start, p_end in find_legal_protected_spans(text):

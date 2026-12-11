@@ -127,11 +127,11 @@ def test_same_value_gets_same_token_across_three_sanitize_calls(tmp_path: Path) 
 
     r1 = pseudo.sanitize(sid, "Client is Ravi Kumar.", detector)
     r2 = pseudo.sanitize(sid, "Follow up with ravi  kumar tomorrow.", detector)
-    r3 = pseudo.sanitize(sid, "Invoice for RAVI KUMAR  approved.", detector)
+    r3 = pseudo.sanitize(sid, "Invoice for RAVI KUMAR approved.", detector)
 
     assert r1.sanitized_text == "Client is [[PERSON_1]]."
     assert r2.sanitized_text == "Follow up with [[PERSON_1]] tomorrow."
-    assert r3.sanitized_text == "Invoice for[[PERSON_1]] approved."
+    assert r3.sanitized_text == "Invoice for [[PERSON_1]] approved."
     assert r1.entities[0].token == r2.entities[0].token == r3.entities[0].token == "[[PERSON_1]]"
 
 
